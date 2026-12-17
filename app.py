@@ -1,20 +1,14 @@
 
-import os
 import streamlit as st
-from guardrails import validate_user_input, validate_agent_output
+import requests
 
-from dotenv import load_dotenv
-from langchain.agents import create_agent
-from langchain_google_genai import ChatGoogleGenerativeAI
-from langchain.messages import HumanMessage, AIMessage
+from guardrails import (
+    validate_user_input,
+    validate_agent_output
+)
 
-from course_tools import get_course_information
-from calculator_tools import calculator
-from study_planner import create_study_plan
-
-
-# Load environment variables
-load_dotenv(override=True)
+# FastAPI backend URL
+BACKEND_URL = "http://127.0.0.1:8000/chat"
 
 
 # Streamlit page settings
@@ -25,53 +19,7 @@ st.set_page_config(
 )
 
 
-# Check Gemini API key
-if not os.getenv("GOOGLE_API_KEY"):
-    st.error("GOOGLE_API_KEY nahi mili. Apni .env file check karein.")
-    st.stop()
-
-
-# Create Gemini model
-model = ChatGoogleGenerativeAI(
-    model="gemini-3.5-flash-lite",
-)
-
-
-# Register tools
-tools = [
-    get_course_information,
-    calculator,
-    create_study_plan
-]
-
-
-# Create AI Agent
-agent = create_agent(
-    model=model,
-    tools=tools,
-    system_prompt="""
-    You are a helpful Student Helper Agent.
-
-    Your job is to help students with their studies.
-
-    Rules:
-    1. Answer in simple English or Roman Urdu.
-    2. Explain difficult terms in easy words.
-    3. Help students understand study topics.
-    4. Give clear and organized answers.
-    5. Use get_course_information for course questions.
-    6. Do not invent course information.
-    7. Be polite and supportive.
-    8. Use calculator for mathematical calculations.
-    9. Use create_study_plan for study plans.
-    10. Ask for missing subjects, daily study hours,
-        or duration before creating a personalized plan.
-    11. Never invent the student's subjects or available study time.
-    """
-)
-
-
-# Convert AI response content into readable text
+# Convert response content into readable text
 def get_response_text(content):
 
     if isinstance(content, str):
@@ -87,8 +35,6 @@ def get_response_text(content):
         return "\n".join(text_parts)
 
     return str(content)
-
-    
 
 
 # Initialize chat history
@@ -111,6 +57,8 @@ with st.sidebar:
 
     st.divider()
 
+    st.info("Backend: FastAPI")
+
     if st.button("🗑️ Clear Chat", use_container_width=True):
         st.session_state.agent_messages = []
         st.rerun()
@@ -130,25 +78,17 @@ st.divider()
 # Display previous conversation
 for message in st.session_state.agent_messages:
 
-    if isinstance(message, HumanMessage):
-        with st.chat_message("user"):
-            st.markdown(get_response_text(message.content))
-
-    elif isinstance(message, AIMessage):
-        response_text = get_response_text(message.content)
-
-        if response_text:
-            with st.chat_message("assistant"):
-                st.markdown(response_text)
+    with st.chat_message(message["role"]):
+        st.markdown(message["content"])
 
 
 # Chat input
-user_input = st.chat_input("Apna study question yahan likhein...")
+user_input = st.chat_input(
+    "Apna study question yahan likhein..."
+)
 
 
-
-
-
+# Process user question
 if user_input:
 
     is_valid, validated_input = validate_user_input(user_input)
@@ -157,49 +97,82 @@ if user_input:
         st.warning(validated_input)
         st.stop()
 
-    user_input = validated_input
+    # Save user message
+    st.session_state.agent_messages.append({
+        "role": "user",
+        "content": validated_input
+    })
 
     with st.chat_message("user"):
-        st.markdown(user_input)
-
-    st.session_state.agent_messages.append(
-        HumanMessage(content=user_input)
-    )
+        st.markdown(validated_input)
 
     with st.chat_message("assistant"):
+
         with st.spinner("Student Helper soch raha hai..."):
+
             try:
-                result = agent.invoke({
-                    "messages": st.session_state.agent_messages
-                })
-
-                st.session_state.agent_messages = result["messages"]
-
-                final_message = next(
-                    (
-                        message
-                        for message in reversed(result["messages"])
-                        if isinstance(message, AIMessage)
-                        and get_response_text(message.content).strip()
-                    ),
-                    None
+                # Send request to FastAPI backend
+                response = requests.post(
+                    BACKEND_URL,
+                    json={"message": validated_input},
+                    timeout=120
                 )
 
-                if final_message:
-                    response = get_response_text(final_message.content)
+                response.raise_for_status()
 
-                    # Apply Output Guardrail
-                    is_valid, validated_output = validate_agent_output(response)
+                result = response.json()
 
-                    if is_valid:
-                        st.markdown(validated_output)
-                    else:
-                        st.warning(validated_output)
+                answer = result.get("answer", "")
+
+                # Output Guardrail
+                is_valid, validated_output = validate_agent_output(
+                    answer
+                )
+
+                if is_valid:
+
+                    st.markdown(validated_output)
+
+                    # Save assistant response
+                    st.session_state.agent_messages.append({
+                        "role": "assistant",
+                        "content": validated_output
+                    })
 
                 else:
-                    st.warning("Agent se response nahi mila.")
+                    st.warning(validated_output)
+
+                    st.session_state.agent_messages.append({
+                        "role": "assistant",
+                        "content": validated_output
+                    })
+
+            except requests.exceptions.ConnectionError:
+
+                st.error(
+                    "FastAPI backend connect nahi ho raha. "
+                    "Pehle backend server start karein."
+                )
+
+            except requests.exceptions.Timeout:
+
+                st.error(
+                    "Backend response mein time lag raha hai. "
+                    "Dobara try karein."
+                )
+
+            except requests.exceptions.HTTPError as error:
+
+                try:
+                    error_detail = response.json().get(
+                        "detail",
+                        str(error)
+                    )
+                except ValueError:
+                    error_detail = str(error)
+
+                st.error(f"Backend Error: {error_detail}")
 
             except Exception as error:
-                st.error(f"Error: {error}")
 
-                
+                st.error(f"Error: {error}")
